@@ -1,0 +1,153 @@
+name: Build ProxyNet v1.2.4 Windows Installer
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python Dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Ensure App Icon Exists (Preserves Original v1 Icon)
+        shell: pwsh
+        run: python scripts/ensure_icon.py
+
+      - name: Download sing-box Core (v1.10.7), WinTUN & Offline Rule-Sets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "assets/core", "assets/rules", "release" | Out-Null
+
+          Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v1.10.7/sing-box-1.10.7-windows-amd64.zip" -OutFile "singbox.zip"
+          Expand-Archive -Path "singbox.zip" -DestinationPath "singbox_tmp" -Force
+          Copy-Item -Path "singbox_tmp/sing-box-1.10.7-windows-amd64/sing-box.exe" -Destination "assets/core/sing-box.exe" -Force
+
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "wintun.zip"
+          Expand-Archive -Path "wintun.zip" -DestinationPath "wintun_tmp" -Force
+          Copy-Item -Path "wintun_tmp/wintun/bin/amd64/wintun.dll" -Destination "assets/core/wintun.dll" -Force
+
+          function Download-RuleSet {
+            param([string]$OutFile, [string[]]$Urls)
+            foreach ($url in $Urls) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile $OutFile -ErrorAction Stop
+                $absPath = (Resolve-Path $OutFile).Path
+                $tmpCfg = Join-Path $env:TEMP "rs_check.json"
+                @{ route = @{ rule_set = @( @{ tag = "test"; type = "local"; format = "binary"; path = $absPath } ) } } | ConvertTo-Json -Depth 5 | Set-Content -Path $tmpCfg -Encoding UTF8
+                & "assets/core/sing-box.exe" check -c $tmpCfg | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                  Write-Host "OK: Downloaded & verified $OutFile from $url"
+                  return
+                }
+                Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+              } catch {
+                Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+          Download-RuleSet "assets/rules/geoip-ir.srs" @(
+            "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs",
+            "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geoip-ir.srs",
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/ir.srs"
+          )
+
+          Download-RuleSet "assets/rules/geosite-ir.srs" @(
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ir.srs",
+            "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geosite-ir.srs",
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ir.srs"
+          )
+
+          Download-RuleSet "assets/rules/geosite-ads.srs" @(
+            "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-ads-all.srs",
+            "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geosite-ads.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+          )
+
+      - name: Run Automated Smoke Tests
+        shell: pwsh
+        run: python scripts/smoke_test.py
+
+      - name: Build Windows Executable with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --onedir --windowed --uac-admin --paths . --name "ProxyNet" --icon "assets/icon.ico" --collect-all webview --collect-all clr_loader --collect-all pythonnet --collect-all pystray --collect-all PIL --hidden-import socks --add-data "web;web" --add-data "assets;assets" app/main.py
+
+      - name: Create Portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/ProxyNet/*" -DestinationPath "release/ProxyNet-Portable-v1.2.4-Win64.zip" -Force
+
+      - name: Build Windows 10/11 Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+
+          $issPath = "installer/setup.iss"
+          if (Test-Path $issPath) {
+            $content = Get-Content $issPath -Raw
+            $content = $content -replace "ProxyBridgePro", "ProxyNet"
+            $content = $content -replace "ProxyBridge Pro", "ProxyNet"
+            $content = $content -replace "1\.0\.0|1\.1\.0|1\.2\.0|1\.2\.1|1\.2\.2|1\.2\.3|1\.3\.0", "1.2.4"
+            Set-Content -Path $issPath -Value $content -Encoding UTF8
+          }
+
+          & $iscc $issPath
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProxyNet-Windows-Installers
+          path: release/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.2.4
+          name: "ProxyNet v1.2.4 (Clean Edition — Auto-Reconnect & Routing Fix)"
+          make_latest: true
+          body: |
+            ## ProxyNet v1.2.4 for Windows 10 & 11 (64-bit)
+
+            - **رفع قطعی مشکل مسدود شدن TCP روی فایروال Public:** حالت پیش‌فرض `gvisor` + ثبت خودکار قانون `profile=any` در نصاب و پیش از هر اتصال
+            - **خروج تمیز `sing-box` و جلوگیری از ماندن `sing-tun Tunnel`:** ارسال `CTRL_C_EVENT` و انتظار واقعی برای آماده شدن TUN (`started at`)
+            - **هشدار خودکار تداخل VPNهای فعال** (مثل Windscribe)
+            - **نسخه ساده و سبک (بدون پلاگین‌های اضافی):** حذف کامل Cloudflare/WARP/Tor/Psiphon برای حداکثر پایداری و حجم کم
+            - **اتصال مجدد خودکار و نامحدود + تشخیص قطعی واقعی ترافیک (Traffic Watchdog):** بررسی دوره‌ای عبور واقعی اینترنت از پروکسی و تلاش نامحدود برای اتصال مجدد
+            - **اصلاح مسیریابی و لاگ:** محدود کردن قانون بایپس به `tun-in` (برای تست دقیق IP و ترافیک از داخل پروکسی)، حذف `chrome.exe` از بایپس پیش‌فرض و حذف کدهای رنگی ناخوانا از لاگ
+            - **اجرا هنگام شروع ویندوز (Task Scheduler UAC-Safe)**
+            - **کنترل کامل از نوار کنار ساعت ویندوز (System Tray)**
+            - **نمایش خودکار نام فارسی کشور، پرچم SVG و IP عمومی**
+            - **تب عیب‌یابی خودکار و کپی گزارش خطا**
+
+            - **نسخه نصبی ویندوز:** `ProxyNet-Setup-v1.2.4-Win64.exe`
+            - **نسخه پرتابل:** `ProxyNet-Portable-v1.2.4-Win64.zip`
+          files: |
+            release/ProxyNet-Setup-v1.2.4-Win64.exe
+            release/ProxyNet-Portable-v1.2.4-Win64.zip
