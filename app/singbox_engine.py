@@ -1,9 +1,11 @@
 import os
+import re
 import sys
 import json
 import time
 import ctypes
 import socket
+import ipaddress
 import threading
 import subprocess
 from collections import deque
@@ -25,7 +27,7 @@ else:
     winreg = None
 
 APP_NAME = "ProxyNet"
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 
 PERSIAN_COUNTRIES = {
     "DE": "آلمان", "NL": "هلند", "US": "ایالات متحده آمریکا", "GB": "انگلستان",
@@ -68,9 +70,12 @@ CONFLICTING_VPNS = {
     "hiddify.exe": "Hiddify",
     "nekobox.exe": "NekoBox",
     "clash-verge.exe": "Clash Verge",
+    "proxybridge.exe": "ProxyBridge",
+    "proxybridgesvc.exe": "ProxyBridge",
 }
 
 DEFAULT_CONFIG = {
+    "config_schema": 2,
     "proxy_type": "http",
     "proxy_host": "192.168.1.102",
     "proxy_port": 8080,
@@ -200,6 +205,8 @@ class ProxyNetEngine:
         }
 
         self.settings = self._load_settings()
+        # پاکسازی قوانین احتمالی جامانده Kill Switch از نسخه‌های قبلی یا کرش ناگهانی
+        self._apply_kill_switch(False)
         self._monitor_thread = threading.Thread(target=self._connection_watchdog_loop, daemon=True)
         self._monitor_thread.start()
 
@@ -212,7 +219,9 @@ class ProxyNetEngine:
         disk_tail = ""
         if self.core_log_path.exists():
             try:
-                lines = self.core_log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                raw_text = self.core_log_path.read_text(encoding="utf-8", errors="ignore")
+                clean_text = re.sub(r"\x1b\[[0-9;]*m", "", raw_text)
+                lines = clean_text.splitlines()
                 disk_tail = "\n".join(lines[-50:])
             except Exception:
                 pass
@@ -227,14 +236,27 @@ class ProxyNetEngine:
 
     def _load_settings(self) -> dict:
         cfg = dict(DEFAULT_CONFIG)
+        needs_migration_save = False
         if self.config_path.exists():
             try:
                 saved = json.loads(self.config_path.read_text(encoding="utf-8"))
                 if isinstance(saved, dict):
+                    old_schema = int(saved.get("config_schema", 1))
                     cfg.update({k: v for k, v in saved.items() if k in DEFAULT_CONFIG})
+                    if old_schema < 2:
+                        # مهاجرت خودکار از نسخه‌های قدیمی: حذف chrome.exe که پیش‌تر به‌صورت پیش‌فرض بایپس شده بود
+                        apps = [a for a in cfg.get("bypass_apps", []) if str(a).strip().lower() != "chrome.exe"]
+                        cfg["bypass_apps"] = apps
+                        cfg["config_schema"] = 2
+                        needs_migration_save = True
             except Exception:
                 pass
         cfg["start_with_windows"] = self.is_windows_startup_enabled()
+        if needs_migration_save:
+            try:
+                self.config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
         return cfg
 
     def save_settings(self, new_settings: dict) -> dict:
@@ -253,9 +275,10 @@ class ProxyNetEngine:
                     self.settings["start_with_windows"] = self.is_windows_startup_enabled()
 
             if "kill_switch" in new_settings and new_settings["kill_switch"] != old_ks:
-                if self._status in ("connected", "reconnecting"):
+                if self._status == "reconnecting":
                     self._apply_kill_switch(bool(new_settings["kill_switch"]))
-                elif not new_settings["kill_switch"]:
+                else:
+                    # در حالت متصل (TUN با strict_route) یا قطع، هرگز قانون BlockAll روی خروجی فعال نباشد
                     self._apply_kill_switch(False)
 
             try:
@@ -384,36 +407,86 @@ class ProxyNetEngine:
         return sorted(found)
 
     # ---------------- Kill Switch و System Proxy Fallback ----------------
+    def _compute_kill_switch_block_cidrs(self) -> list[str]:
+        """محاسبه رنج‌های IP عمومی برای مسدودسازی هنگام قطعی، با استثنای LAN، Loopback و آی‌پی پروکسی مبدأ."""
+        excluded = [
+            ipaddress.ip_network("0.0.0.0/8"),
+            ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("100.64.0.0/10"),
+            ipaddress.ip_network("127.0.0.0/8"),
+            ipaddress.ip_network("169.254.0.0/16"),
+            ipaddress.ip_network("172.16.0.0/12"),
+            ipaddress.ip_network("192.168.0.0/16"),
+            ipaddress.ip_network("224.0.0.0/4"),
+            ipaddress.ip_network("240.0.0.0/4"),
+        ]
+        host = str(self.settings.get("proxy_host", "")).strip()
+        if host:
+            proxy_ips = set()
+            try:
+                ip_obj = ipaddress.ip_address(host)
+                if ip_obj.version == 4:
+                    proxy_ips.add(str(ip_obj))
+            except ValueError:
+                try:
+                    _, _, addrs = socket.gethostbyname_ex(host)
+                    proxy_ips.update(addrs)
+                except Exception:
+                    pass
+            for ip_str in proxy_ips:
+                try:
+                    excluded.append(ipaddress.ip_network(f"{ip_str}/32"))
+                except ValueError:
+                    pass
+
+        remaining = [ipaddress.ip_network("0.0.0.0/0")]
+        for ex in excluded:
+            next_rem = []
+            for net in remaining:
+                if net.overlaps(ex):
+                    next_rem.extend(net.address_exclude(ex))
+                else:
+                    next_rem.append(net)
+            remaining = next_rem
+        return [str(n) for n in ipaddress.collapse_addresses(remaining)]
+
     def _apply_kill_switch(self, enable: bool):
+        """
+        نکته مهم فایروال ویندوز: قانون action=block همیشه بر action=allow اولویت دارد.
+        بنابراین Kill Switch فایروالی فقط هنگام افت ناگهانی (reconnecting) و صرفاً روی IPهای عمومی
+        (به جز LAN و IP پروکسی مبدأ) اعمال می‌شود و به‌محض اتصال مجدد TUN بلافاصله برداشته می‌شود.
+        """
         if os.name != "nt":
             return
         rules = ("ProxyNet_KillSwitch_BlockAll", "ProxyNet_KillSwitch_AllowProxy", "ProxyNet_KillSwitch_AllowCore")
+        netsh = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "netsh.exe")
         try:
             for r in rules:
                 subprocess.run(
-                    ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={r}"],
-                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW
+                    [netsh, "advfirewall", "firewall", "delete", "rule", f"name={r}"],
+                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5
                 )
-            if enable:
-                host = self.settings.get("proxy_host", "192.168.1.102")
-                port = int(self.settings.get("proxy_port", 8080))
-                subprocess.run(
-                    ["netsh", "advfirewall", "firewall", "add", "rule",
-                     f"name={rules[1]}", "dir=out", "action=allow", "protocol=TCP",
-                     f"remoteip={host}", f"remoteport={port}"],
-                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW
-                )
-                if self.singbox_bin.exists():
+            if enable and is_admin():
+                block_cidrs = self._compute_kill_switch_block_cidrs()
+                if block_cidrs:
                     subprocess.run(
-                        ["netsh", "advfirewall", "firewall", "add", "rule",
-                         f"name={rules[2]}", "dir=out", "action=allow", f"program={self.singbox_bin}"],
-                        capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW
+                        [netsh, "advfirewall", "firewall", "add", "rule",
+                         f"name={rules[0]}", "dir=out", "action=block",
+                         f"remoteip={','.join(block_cidrs)}", "profile=any", "enable=yes"],
+                        capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5
                     )
-                subprocess.run(
-                    ["netsh", "advfirewall", "firewall", "add", "rule",
-                     f"name={rules[0]}", "dir=out", "action=block", "remoteip=any", "profile=any"],
-                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW
-                )
+        except Exception:
+            pass
+
+    def _flush_windows_dns_cache(self):
+        """پاکسازی کش DNS ویندوز پس از اتصال تا آی‌پی‌های مسموم‌شده قبلی (مثل 10.10.34.x) بلافاصله تازه‌سازی شوند."""
+        if os.name != "nt":
+            return
+        try:
+            subprocess.run(
+                [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "ipconfig.exe"), "/flushdns"],
+                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5
+            )
         except Exception:
             pass
 
@@ -543,7 +616,7 @@ class ProxyNetEngine:
         }
 
     # ---------------- ساخت کانفیگ مقاوم sing-box v1.10.7 ----------------
-    def build_singbox_config(self, use_tun=True, tun_stack="gvisor", mixed_port=10808, use_rule_sets=True, tun_name="ProxyNetTUN") -> dict:
+    def build_singbox_config(self, use_tun=True, tun_stack="gvisor", mixed_port=10808, use_rule_sets=True, strict_route=True, tun_name="ProxyNetTUN") -> dict:
         ptype = self.settings.get("proxy_type", "http").lower()
         host = self.settings.get("proxy_host", "192.168.1.102").strip()
         port = int(self.settings.get("proxy_port", 8080))
@@ -566,7 +639,8 @@ class ProxyNetEngine:
                 "tag": "mixed-in",
                 "listen": "127.0.0.1",
                 "listen_port": int(mixed_port),
-                "sniff": True
+                "sniff": True,
+                "sniff_override_destination": True
             }
         ]
         if use_tun and self.settings.get("tun_mode", True):
@@ -577,13 +651,16 @@ class ProxyNetEngine:
                 "address": ["172.19.0.1/30"],
                 "mtu": 1400,
                 "auto_route": True,
-                "strict_route": False,
+                "strict_route": bool(strict_route),
                 "stack": tun_stack,
-                "sniff": True
+                "sniff": True,
+                "sniff_override_destination": True
             })
 
         rules = [
             {"protocol": "dns", "outbound": "dns-out"},
+            # جلوگیری از هدایت آی‌پی‌های مسموم‌شده DNS به مسیر direct توسط ip_is_private
+            {"ip_cidr": ["10.10.34.34/32", "10.10.34.35/32", "10.10.34.36/32"], "outbound": "proxy"},
             {"ip_is_private": True, "outbound": "direct"}
         ]
         if outbound_proxy["type"] == "http":
@@ -602,11 +679,13 @@ class ProxyNetEngine:
             rule_sets.append({"tag": "geosite-ads", "type": "local", "format": "binary", "path": str(ads_srs)})
             rules.append({"rule_set": "geosite-ads", "outbound": "block"})
 
+        has_geosite_ir = False
         if self.settings.get("bypass_iran", True):
             rules.append({"domain_suffix": [".ir"], "outbound": "direct"})
             if use_rule_sets and geosite_ir_srs.exists():
                 rule_sets.append({"tag": "geosite-ir", "type": "local", "format": "binary", "path": str(geosite_ir_srs)})
                 rules.append({"rule_set": "geosite-ir", "outbound": "direct"})
+                has_geosite_ir = True
             if use_rule_sets and geoip_ir_srs.exists():
                 rule_sets.append({"tag": "geoip-ir", "type": "local", "format": "binary", "path": str(geoip_ir_srs)})
                 rules.append({"rule_set": "geoip-ir", "outbound": "direct"})
@@ -615,21 +694,27 @@ class ProxyNetEngine:
         if rule_sets:
             route_cfg["rule_set"] = rule_sets
 
+        dns_rules = [
+            {"outbound": "any", "server": "local-dns"}
+        ]
+        if self.settings.get("bypass_iran", True):
+            dns_rules.append({"domain_suffix": [".ir"], "server": "local-dns"})
+            if has_geosite_ir:
+                dns_rules.append({"rule_set": "geosite-ir", "server": "local-dns"})
+
         dns_cfg = {
             "servers": [
                 {"tag": "proxy-dns", "address": "https://1.1.1.1/dns-query", "detour": "proxy"},
                 {"tag": "local-dns", "address": "223.5.5.5", "detour": "direct"}
             ],
-            "rules": [
-                {"outbound": "any", "server": "local-dns"},
-                {"domain_suffix": [".ir"], "server": "local-dns"}
-            ],
+            "rules": dns_rules,
             "final": "proxy-dns",
-            "strategy": "ipv4_only"
+            "strategy": "ipv4_only",
+            "independent_cache": True
         }
 
         return {
-            "log": {"level": "info", "timestamp": True, "disable_color": True},
+            "log": {"level": "info", "timestamp": True},
             "dns": dns_cfg,
             "inbounds": inbounds,
             "outbounds": [
@@ -878,23 +963,24 @@ class ProxyNetEngine:
 
         strategies = []
         if want_tun:
-            strategies.append(("TUN (gvisor)", True, "gvisor", True, "ProxyNetTUN"))
-            strategies.append(("TUN (mixed)", True, "mixed", True, "ProxyNetTUN2"))
-            strategies.append(("TUN (حالت ایمن)", True, "gvisor", False, "ProxyNetTUN3"))
-        strategies.append(("System Proxy (جایگزین خودکار)", False, "gvisor", True, "ProxyNetTUN"))
-        strategies.append(("System Proxy (حالت ایمن)", False, "gvisor", False, "ProxyNetTUN"))
+            strategies.append(("TUN (gvisor)", True, "gvisor", True, True, "ProxyNetTUN"))
+            strategies.append(("TUN (mixed)", True, "mixed", True, True, "ProxyNetTUN2"))
+            strategies.append(("TUN (حالت ایمن)", True, "gvisor", False, False, "ProxyNetTUN3"))
+        strategies.append(("System Proxy (جایگزین خودکار)", False, "gvisor", True, False, "ProxyNetTUN"))
+        strategies.append(("System Proxy (حالت ایمن)", False, "gvisor", False, False, "ProxyNetTUN"))
 
         last_raw_err = ""
-        for label, use_tun, stack, use_rs, tun_name in strategies:
+        for label, use_tun, stack, use_rs, strict_r, tun_name in strategies:
             if self._manual_disconnect or self._cancel_reconnect.is_set():
                 return False, "لغو شد", ""
             self._append_log(f"تلاش راه‌اندازی هسته با حالت: {label} (پورت {mixed_port})")
             cfg = self.build_singbox_config(
                 use_tun=use_tun, tun_stack=stack, mixed_port=mixed_port,
-                use_rule_sets=use_rs, tun_name=tun_name
+                use_rule_sets=use_rs, strict_route=strict_r, tun_name=tun_name
             )
             ok, raw_err = self._spawn_singbox(cfg, use_tun=use_tun, tun_name=tun_name)
             if ok:
+                self._apply_kill_switch(False)
                 with self._lock:
                     self._active_mode = label
                     self.geo_info["ping_ms"] = ping_ms
@@ -903,6 +989,7 @@ class ProxyNetEngine:
                     self._set_windows_system_proxy(True, port=mixed_port)
                 else:
                     self._set_windows_system_proxy(False)
+                    self._flush_windows_dns_cache()
                 self._append_log(f"هسته با موفقیت در حالت {label} آماده و پایدار شد.")
                 return True, f"متصل ({label})", ""
             last_raw_err = raw_err
@@ -921,8 +1008,8 @@ class ProxyNetEngine:
             self._status = "connecting"
             self._status_message = "در حال تنظیم فایروال و انتظار برای آماده شدن TUN..."
             self._last_diagnosis = ""
-            if self.settings.get("kill_switch", False):
-                self._apply_kill_switch(True)
+            # مطمئن شویم هیچ قانون BlockAll پیش از برقراری اتصال راه sing-box و برنامه‌ها را نبندد
+            self._apply_kill_switch(False)
         self._notify()
 
         ok, msg, diag = self._start_core_once()
@@ -940,6 +1027,8 @@ class ProxyNetEngine:
             threading.Thread(target=self.detect_exit_geoip, daemon=True).start()
         else:
             if self.settings.get("auto_reconnect", True) and not self._manual_disconnect:
+                if self.settings.get("kill_switch", False):
+                    self._apply_kill_switch(True)
                 with self._lock:
                     self._status = "reconnecting"
                     self._reconnect_attempt = 1
@@ -951,8 +1040,7 @@ class ProxyNetEngine:
                     self._status = "error"
                     self._last_diagnosis = diag
                     self._status_message = msg
-                    if not self.settings.get("kill_switch", False):
-                        self._apply_kill_switch(False)
+                    self._apply_kill_switch(False)
                 self._notify()
         return self.get_full_state()
 
@@ -1133,10 +1221,13 @@ class ProxyNetEngine:
             self._consecutive_traffic_failures = 0
             self._reconnecting_reason = reason
             if not auto_rec:
+                self._apply_kill_switch(False)
                 self._status = "error"
                 self._last_diagnosis = diag
                 self._status_message = short_msg
             else:
+                if self.settings.get("kill_switch", False):
+                    self._apply_kill_switch(True)
                 self._status = "reconnecting"
                 self._reconnect_attempt = 1
                 self._last_diagnosis = diag

@@ -2,7 +2,7 @@
 
 # ProxyNet
 
-**v1.2.4** · Windows 10 & 11 (64-bit) · Powered by `sing-box`
+**v1.2.5** · Windows 10 & 11 (64-bit) · Powered by `sing-box`
 
 <p>
   <a href="#persian"><b>فارسی (Persian)</b></a>
@@ -13,7 +13,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Version-1.2.4-0ea5e9?style=for-the-badge" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-1.2.5-0ea5e9?style=for-the-badge" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64)-2563eb?style=for-the-badge" alt="Platform" />
   <img src="https://img.shields.io/badge/Core-sing--box%20v1.10.7-10b981?style=for-the-badge" alt="Core" />
 </p>
@@ -47,8 +47,8 @@
 
 از بخش **Releases** همین مخزن دانلود کنید:
 
-1. **نسخه نصبی (پیشنهادی):** `ProxyNet-Setup-v1.2.4-Win64.exe`
-2. **نسخه پرتابل (بدون نصب):** `ProxyNet-Portable-v1.2.4-Win64.zip`
+1. **نسخه نصبی (پیشنهادی):** `ProxyNet-Setup-v1.2.5-Win64.exe`
+2. **نسخه پرتابل (بدون نصب):** `ProxyNet-Portable-v1.2.5-Win64.zip`
 
 </div>
 
@@ -76,8 +76,8 @@
 
 Download from the **Releases** section:
 
-1. **Installer (Recommended):** `ProxyNet-Setup-v1.2.4-Win64.exe`
-2. **Portable:** `ProxyNet-Portable-v1.2.4-Win64.zip`
+1. **Installer (Recommended):** `ProxyNet-Setup-v1.2.5-Win64.exe`
+2. **Portable:** `ProxyNet-Portable-v1.2.5-Win64.zip`
 
 ---
 
@@ -102,8 +102,8 @@ Download from the **Releases** section:
 
 请前往本仓库 **Releases** 页面下载：
 
-1. **安装版（推荐）：** `ProxyNet-Setup-v1.2.4-Win64.exe`
-2. **便携版（免安装）：** `ProxyNet-Portable-v1.2.4-Win64.zip`
+1. **安装版（推荐）：** `ProxyNet-Setup-v1.2.5-Win64.exe`
+2. **便携版（免安装）：** `ProxyNet-Portable-v1.2.5-Win64.zip`
 
 ---
 

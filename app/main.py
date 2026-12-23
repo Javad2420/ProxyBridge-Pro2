@@ -230,7 +230,7 @@ def main():
     tray.start()
 
     window = webview.create_window(
-        title="ProxyNet v1.2.4",
+        title="ProxyNet v1.2.5",
         url=html_path.as_uri(),
         js_api=api,
         width=1000,
